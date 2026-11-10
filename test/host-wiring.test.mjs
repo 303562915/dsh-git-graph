@@ -183,6 +183,61 @@ try {
   await wsRoute.handler({ url: '/git-graph/api?op=autosyncget' }, res)
   const bareSync = JSON.parse(res.body)
   check('autosync: works without session services', bareSync.ok === true && typeof bareSync.config.intervalMinutes === 'number', res.body)
+
+  /* ---------- 11. a context that THROWS when reading ctx.interval (Cordis does
+     that without `timer` in inject) must still mount and still schedule: this
+     exact failure once kept the whole plugin row from activating. ---------- */
+  {
+    let route2 = null
+    const thrower = {
+      webServer: { register: (r) => { route2 = r; return () => {} } },
+      on: () => {},
+      get: () => undefined,
+    }
+    for (const key of ['interval', 'setInterval']) {
+      Object.defineProperty(thrower, key, {
+        get() { throw new Error(`cannot get property "timer" without inject`) },
+      })
+    }
+    const realSetInterval = globalThis.setInterval
+    let scheduled = null
+    globalThis.setInterval = (fn, ms) => { scheduled = { fn, ms }; return 0 }
+    let threw = ''
+    try { mod.apply(thrower, {}) } catch (err) { threw = String((err && err.message) || err) }
+    finally { globalThis.setInterval = realSetInterval }
+    check('timer access throws: plugin still activates', threw === '' && !!route2, threw || (route2 ? 'mounted' : 'route not registered'))
+    check('timer access throws: falls back to a plain interval', !!scheduled && scheduled.ms === 15000, JSON.stringify(scheduled && scheduled.ms))
+  }
+
+  /* ---------- 12. Cordis-like strict context: reading ANY service property it
+     did not inject throws. apply() must survive that class of bug (it once kept
+     the whole plugin row from activating) and still answer its ops. ---------- */
+  {
+    let route3 = null
+    const base = {
+      webServer: { register: (r) => { route3 = r; return () => {} } },
+      on: () => {},
+      get: () => undefined,
+    }
+    const strict = new Proxy(base, {
+      get(target, prop) {
+        if (typeof prop !== 'string') return undefined
+        if (prop in target) return target[prop]
+        throw new Error(`cannot get property "${prop}" without inject`)
+      },
+    })
+    let threw = ''
+    try { mod.apply(strict, {}) } catch (err) { threw = String((err && err.message) || err) }
+    check('strict ctx: plugin still activates', threw === '' && !!route3, threw || (route3 ? 'mounted' : 'no route'))
+    if (route3) {
+      const strictRes = { status: 0, body: '', writeHead(s) { this.status = s }, end(b) { this.body = b } }
+      let opErr = ''
+      try { await route3.handler({ url: '/git-graph/api?op=sessionws&sid=x' }, strictRes) } catch (err) { opErr = String((err && err.message) || err) }
+      let parsed = null
+      try { parsed = JSON.parse(strictRes.body) } catch { parsed = null }
+      check('strict ctx: sessionws still answers', opErr === '' && !!parsed && parsed.ok === true, opErr || strictRes.body)
+    }
+  }
 } catch (err) {
   failures++
   console.log('FAIL  unexpected exception — ' + (err && err.stack ? err.stack : err))

@@ -43,6 +43,10 @@ dsh-git-graph 是 DeepSeek Harness (DSH) Web GUI 的嵌入式 Git 仓库图谱�
 | `suggestmsg` | 依据工作区 diff 统计生成提交信息候选（启发式，无外部 AI 调用） | — |
 | `checkupdate` | 对比本地版本与 GitHub 最新 tag（`git ls-remote --tags`，复用 git 全局代理/sslBackend/version 配置），返回 `{current, latest, hasUpdate, managed}`；插件目录在 git 工作区内时 `managed:'git'`、`hasUpdate` 强制 false、`latest` 置空 | — |
 | `autoupdate` | 一键自更新：`git clone --depth 1 --branch <tag>` 下载到临时目录 → 校验 `index.js`/`web/index.html` → 同级目录备份（`<插件目录>.bak-<ts>`，`pruneBackups` 保留最新 1 份）→ 清空并替换 → 需重启 dsh web 生效；失败自动回滚备份；git 工作区挂载时直接 409 `git-managed` 拒绝 | `tag` |
+| `sessionws` | 解析「本对话的工作目录」：`ctx.get('sessions')` 取 Session（`workingDirectory.get(session)` 优先，退回 `session.header.cwd`）；无 sid 或 sid 未知时退回**最新的有目录的会话**（页面独立打开的场景），再退回 `workingDirectory.defaultDirectory`；两个服务都不存在时返回 `cwd:''`（不抛错）。返回 `{cwd, source, sid, others}`，`source` ∈ `session`/`latest-session`/`default`（v0.15） | `sid` |
+| `autosyncget` | 读自动提交设置 + 最近一次执行结果（`{config, status, running}`）；`config` 含 `enabled/intervalMinutes/repo/push/message/lastRun/nextRun`（v0.15） | — |
+| `autosyncset` | 写自动提交设置（部分更新）：`repo` 会 `findGitRoot` + 校验工作树后接管为目标仓库；`minutes` 夹到 1–1440；`enabled/push` 用 `1|0`；`message` 为空则保持原值；开启且 `lastRun` 为 0 时立刻置为「已到期」（下个 tick 即执行）；启用但没有仓库返回 400 `missing-repo`（v0.15） | `repo`、`enabled`、`minutes`、`push`、`message` |
+| `autosyncnow` | 立即执行一次自动提交+推送（忽略排期，仍受 `busy` 并发保护）（v0.15） | — |
 | `listdir` | 「打开文件夹」目录浏览（只读）：列出子目录（不含文件，跳过 `.git`），每项 `git` 标记=存在 `.git` 条目；无 `path` 时返回盘符列表（win32）或 `/`；返回 `root`（`findGitRoot` 结果，供前端判断「打开此文件夹」可用性）；超 500 项截断 | `path` |
 | `addrepo` | 「打开文件夹」确认添加：对路径 `findGitRoot` 向上定位仓库根 → 加入可访问集合（`recentKeys`）→ 返回 `{repo}`；非 git 仓库报 `not-a-git-repo` | `path` |
 | `show` / `diff` / `filediff` | 提交详情 / 完整补丁 / 单文件 diff | `hash`、`file` |
@@ -53,7 +57,7 @@ dsh-git-graph 是 DeepSeek Harness (DSH) Web GUI 的嵌入式 Git 仓库图谱�
 - **写操作刷新流**：`gitop` 成功后清空 `wdDiffCache` → `refreshWorkdir()`；`commit` 等改变历史/分支的操作用 `reloadGraphLight()`（不重新解析会话工作区）
 - **diff 高亮**：统一用 `highlightDiff(pre, text)` 渲染 diff（行级 `.df-head/.df-hunk/.df-add/.df-del`）；未跟踪内容/错误信息仍用 `pre.textContent`
 - **分页**：`graph` op 支持 `limit`/`skip` + `total`（rev-list --count）；客户端 `PAGE=200`，`LOADED`/`TOTAL` 跟踪进度，`render()` 末尾按 `TOTAL > LOADED` 渲染「加载更多」按钮，`loadMore()` 追加去重
-- **状态记忆**：`loadStored/saveStored` 封装 localStorage；键统一 `gg2-` 前缀（v0.8 起）：`gg2-theme`、`gg2-wdshow`（分组开关）、`gg2-wdfolded`（面板折叠）、`gg2-wdgroupfolded`（组折叠）、`gg2-brfolded`（分支组折叠）、`gg2-bfilter`（分支过滤勾选 refnames，null=全选）；分支过滤按 refname 记忆（sha 会变）。v0.11 新增：`gg2-repos`（「打开文件夹」添加的仓库路径数组，每次 `load()` 通过 `repos?add=` 重新注册到服务端）、`gg2-currepo`（上次选择/打开的仓库，加载时优先选它）
+- **状态记忆**：`loadStored/saveStored` 封装 localStorage；键统一 `gg2-` 前缀（v0.8 起）：`gg2-theme`、`gg2-wdshow`（分组开关）、`gg2-wdfolded`（面板折叠）、`gg2-wdgroupfolded`（组折叠）、`gg2-brfolded`（分支组折叠）、`gg2-bfilter`（分支过滤勾选 refnames，null=全选）；分支过滤按 refname 记忆（sha 会变）。v0.11 新增：`gg2-repos`（「打开文件夹」添加的仓库路径数组，每次 `load()` 通过 `repos?add=` 重新注册到服务端）、`gg2-currepo`（上次选择/打开的仓库，加载时优先选它）。v0.15 新增：`gg2-autosync`（自动提交偏好：enabled/minutes/push/message）、`gg2-picks`（**按对话**记忆的手动仓库选择，键为 sid；本对话有手动选择时优先于会话工作区根）
 - **打开文件夹**（v0.11）：客户端 `listdir`/`addrepo` 走「📂 打开」按钮或空态按钮（`#btnOpenDir`/`#btnOpenDirEmpty`）；选中文件夹 `addrepo` 成功 → 写入 `gg2-repos`/`gg2-currepo` → `REPO=新仓库` → `load()` 全量重载；空态时 `REPO` 为 null 且 `api()` 不带 repo 参数，服务端 `listdir`/`addrepo`/`repos` 在 repo 校验之前处理，无碍
 - **右键菜单**：无害操作（复制/查看详情/打标签/从提交新建分支/打开 GitHub 提交页/复制仓库路径/打开文件夹）；写操作走 `gitop`（tag / tag-delete / tag-rename / branch），`remoteinfo` 失败或无远程时 GitHub 项给出提示
 - **远程/分支操作**（v0.9）：顶栏 `⬇ 拉取`（`gitop fetch` = `git fetch --all --prune`）+ `⬆ 推送`（`gitop push` 当前分支，确认框「确认推送」）；分支组头右键菜单——本地分支：🔄 切换（`checkout`，有未提交改动时先确认）、⬆ 推送该分支、🗑️ 删除（`delete-branch`，`-d` 拒绝未合并分支，HEAD 分支禁止删除）；远程分支：⬇ 拉取、复制远程分支名。fetch/pull/push 用 120s 超时（`runGit` 第 4 参）；**远程组头始终生成**——chain 为空（无独有提交）时仍显示组头，标签区分「已同步」（tip 等于同名本地分支）与「已包含」（提交全部由其他组显示）
@@ -65,7 +69,9 @@ dsh-git-graph 是 DeepSeek Harness (DSH) Web GUI 的嵌入式 Git 仓库图谱�
 - **快捷键**：`Ctrl+/` 开关快捷键面板（`#shortcutDlg`）、`Ctrl+F` 聚焦搜索、`Ctrl+B` 折叠/展开全部分支组、`↑/↓`+`j/k` 导航、`Enter` 详情、`Esc` 关闭；提交对话框内 `✨ AI 生成提交信息` 调 `suggestmsg` 填充候选（可编辑）
 - **分支过滤语义**：不勾选的分支其提交与分组头完全隐藏；`visibleSet()` 返回空集时显示空列表（禁止回落全显）；`buildRows(vis)` 对本地与远程分支都生成可折叠分组——**过滤激活时，tip 不在可见集的分支直接跳过且不标记 seen**（否则其祖先提交会被吞掉，导致共享该祖先的可见分支组变空），leftovers 也按可见集过滤（已完全合并进已显示提交的分支不重复生成）
 - **未提交改动**：常驻图谱顶部 `#wdPanel`（`refreshWorkdir` 拉取 workstatus 并渲染面板 + 状态栏）；分组（staged 按 X 码、unstaged 按 Y 码、`??` 为未跟踪、冲突码 `U`）；`workfile` 按需加载 + 客户端缓存（`wdDiffCache`）；无改动时显示「✓ 工作区干净」；分组显隐由 `WD_SHOW` 控制（顶栏 ☑ 分组菜单），面板/分组折叠用 `WD_FOLDED` / `WD_GROUP_FOLDED`；`#wdPanel` 禁止加 `overflow:hidden`（会裁切绝对定位的分组菜单）
-- **解析细节**：`porcelain -z` 重命名两条记录（`XY <新路径>` + `<旧路径>`）；`numstat -z` 重命名为 `n\tn` + 旧路径 + 新路径；Windows 路径先 `replace(/\\/g,'/')` 再比较
+- **自动提交 + 推送**（v0.15）：Host 端 15 秒 tick（`AUTO_SYNC_TICK_MS`，`runAutoSync` 内部按 `intervalMinutes` 门控 + `running` 并发保护）执行 `git add -A` → commit（模板 `{time}/{branch}/{count}/{files}`）→ push origin；合并/变基/游离 HEAD/无改动跳过，推送失败保留本地提交下轮重试；首次启用置 `lastRun` 为「已到期」（下个 tick 执行），**重启后不补跑**（等一个完整间隔，避免提交隔夜半成品）；设置持久化在 `$DSH_HOME/git-graph-autosync.json` —— 必须放插件目录外，`applyUpdate` 的 `clearTree` 会清空插件目录
+- **定时器铁律（教训：曾导致整行插件激活失败）**：`ctx.interval` / `ctx.setInterval` 是 Cordis 混入的 timer 服务辅助方法，**未在 `inject` 声明 `timer` 时，读取属性本身就会抛** `cannot get property "timer" without inject`。`scheduleEvery(ctx, fn, ms)` 因此把**属性访问和调用都包在 try/catch** 里，读不到就退回普通 `setInterval` + `ctx.on('dispose', stop)`。改这段时必须保留守卫，并且 `npm test` 里的 `host-wiring.test.mjs` 有专门用例（getter 抛错的 ctx 仍要能挂载并排期）
+
 
 ## 开发与验证流程
 

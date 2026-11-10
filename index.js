@@ -635,12 +635,19 @@ export async function autoSyncOnce(options = {}) {
 
 /** Run `fn` every `ms`; returns a disposer. Prefers the Cordis timer service so
  *  the interval is torn down with the plugin fiber (and never schedules a second
- *  timer next to it). */
+ *  timer next to it).
+ *
+ *  Cordis mixes those helpers into the context, but READING them without
+ *  `timer` in this plugin's `inject` throws ("cannot get property \"timer\"
+ *  without inject"), so the property access itself is guarded too — otherwise
+ *  the whole plugin row fails to activate. */
 function scheduleEvery(ctx, fn, ms) {
   for (const key of ['interval', 'setInterval']) {
-    if (typeof ctx[key] === 'function') {
+    let helper = null
+    try { helper = ctx[key] } catch { helper = null }
+    if (typeof helper === 'function') {
       try {
-        const stop = ctx[key](fn, ms)
+        const stop = helper.call(ctx, fn, ms)
         // A Cordis helper may return nothing (disposal follows the fiber):
         // accept that instead of stacking a plain interval on top of it.
         return typeof stop === 'function' ? stop : () => {}
@@ -649,9 +656,7 @@ function scheduleEvery(ctx, fn, ms) {
   }
   const id = setInterval(fn, ms)
   const stop = () => clearInterval(id)
-  if (typeof ctx.on === 'function') {
-    try { ctx.on('dispose', stop) } catch { /* no disposal hook available */ }
-  }
+  try { if (typeof ctx.on === 'function') ctx.on('dispose', stop) } catch { /* no disposal hook available */ }
   return stop
 }
 
