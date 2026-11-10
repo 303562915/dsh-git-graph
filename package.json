@@ -1,7 +1,7 @@
 {
   "name": "dsh-git-graph",
-  "version": "0.14.0",
-  "description": "DSH plugin: embedded git repository graph visualizer for the DeepSeek Harness web GUI - commit history graph, branch filtering, code diffs, VSCode-style uncommitted changes panel",
+  "version": "0.15.0",
+  "description": "DSH plugin: embedded git repository graph visualizer for the DeepSeek Harness web GUI - commit history graph, branch filtering, code diffs, VSCode-style uncommitted changes panel, opt-in scheduled auto commit + push",
   "license": "MIT",
   "type": "module",
   "main": "index.js",
@@ -49,7 +49,8 @@
   },
   "scripts": {
     "check:compat": "node scripts/check-compat.mjs",
-    "publish:npm": "node scripts/publish.mjs"
+    "publish:npm": "node scripts/publish.mjs",
+    "test": "node test/autosync.test.mjs && node test/host-wiring.test.mjs && node test/markup.test.mjs"
   },
   "dsh": {
     "manifestVersion": 1,

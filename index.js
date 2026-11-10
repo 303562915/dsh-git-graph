@@ -6,7 +6,7 @@
 import { execFile, execFileSync } from 'node:child_process'
 import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import net from 'node:net'
 
@@ -235,6 +235,78 @@ function pruneBackups() {
   for (const b of baks.slice(0, -1)) rmSync(join(parent, b), { recursive: true, force: true })
 }
 
+/* ===================== session workspace resolution =====================
+ * The graph follows the hosting conversation's directory. The page can ask the
+ * Host instead of guessing: `ctx.sessions` holds the live Session (whose header
+ * carries `cwd`) and `ctx.workingDirectory` owns each Session's committed
+ * directory. Both are optional services, so every access is guarded and the
+ * caller falls back to its own lookup when they are absent.
+ */
+
+function sessionCwd(session, workingDirectory) {
+  if (!session) return ''
+  try {
+    const viaService = workingDirectory && typeof workingDirectory.get === 'function' ? workingDirectory.get(session) : ''
+    if (viaService) return String(viaService)
+  } catch { /* session without a committed directory */ }
+  try {
+    const header = session.header
+    if (header && header.cwd) return String(header.cwd)
+  } catch { /* unreadable session */ }
+  return ''
+}
+
+/** Resolve one session's working directory (and, as a fallback for a page
+ *  opened without ?sid=, the newest session that has one). */
+function resolveSessionWorkspace(ctx, sid) {
+  const out = { cwd: '', source: '', sessionId: sid || '', others: [] }
+  const optional = (name) => {
+    try { return typeof ctx.get === 'function' ? ctx.get(name) : undefined } catch { return undefined }
+  }
+  const sessions = optional('sessions')
+  const workingDirectory = optional('workingDirectory')
+  let list = []
+  if (sessions && typeof sessions.list === 'function') {
+    try { list = sessions.list() || [] } catch { list = [] }
+  }
+  if (sessions && sid && typeof sessions.get === 'function') {
+    let session = null
+    try { session = sessions.get(sid) } catch { session = null }
+    const cwd = sessionCwd(session, workingDirectory)
+    if (cwd) {
+      out.cwd = cwd
+      out.source = 'session'
+      return out
+    }
+  }
+  // Standalone page: the newest other session with a directory is the best hint.
+  const ranked = []
+  for (const session of list) {
+    let id = ''
+    try { id = String(session.id || '') } catch { id = '' }
+    if (sid && id === sid) continue
+    const cwd = sessionCwd(session, workingDirectory)
+    if (!cwd) continue
+    let at = 0
+    try { at = Number(session.header && session.header.createdAt) || 0 } catch { at = 0 }
+    ranked.push({ cwd, at })
+  }
+  ranked.sort((a, b) => b.at - a.at)
+  out.others = ranked.slice(0, 5).map((r) => r.cwd)
+  if (ranked.length) {
+    out.cwd = ranked[0].cwd
+    out.source = 'latest-session'
+    return out
+  }
+  try {
+    if (workingDirectory && workingDirectory.defaultDirectory) {
+      out.cwd = String(workingDirectory.defaultDirectory)
+      out.source = 'default'
+    }
+  } catch { /* no default directory available */ }
+  return out
+}
+
 /** Walk upward from `start` until a directory containing `.git` is found. */
 function findGitRoot(start) {
   let dir = String(start).replace(/\\/g, '/').replace(/\/+$/, '') || '/'
@@ -345,6 +417,244 @@ function parseNumstatZ(buf) {
   return map
 }
 
+/* ===================== auto commit + push =====================
+ * Opt-in timer: every N minutes (1..1440, default 1) it commits every working
+ * tree change of ONE repository and pushes the branch to origin.
+ *
+ * Settings live in `$DSH_HOME/git-graph-autosync.json` — not in the plugin
+ * directory, which the self-updater wipes (applyUpdate -> clearTree).
+ *
+ * `autoSyncOnce` is plain git + fs (no ctx, no globals), so
+ * `node test/autosync.test.mjs` can exercise it against throwaway repos.
+ */
+
+const AUTO_SYNC_FILE = 'git-graph-autosync.json'
+const AUTO_SYNC_TICK_MS = 15000
+const AUTO_SYNC_MIN_MINUTES = 1
+const AUTO_SYNC_MAX_MINUTES = 1440
+const AUTO_SYNC_DEFAULTS = {
+  enabled: false,
+  intervalMinutes: 1,
+  repo: '',
+  push: true,
+  message: 'chore: 自动提交 {time}',
+  lastRun: 0,
+  lastResult: null,
+}
+
+function autoSyncPath() {
+  const home = process.env.DSH_HOME || join(homedir(), '.dsh')
+  return join(home, AUTO_SYNC_FILE)
+}
+
+function loadAutoSyncState() {
+  try {
+    const raw = JSON.parse(readFileSync(autoSyncPath(), 'utf8'))
+    return { ...AUTO_SYNC_DEFAULTS, ...(raw && typeof raw === 'object' ? raw : {}) }
+  } catch {
+    return { ...AUTO_SYNC_DEFAULTS }
+  }
+}
+
+function saveAutoSyncState(state) {
+  const file = autoSyncPath()
+  try {
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, JSON.stringify(state, null, 2), 'utf8')
+    return true
+  } catch {
+    return false // best effort: the timer keeps running from memory
+  }
+}
+
+/** Clamped interval in milliseconds (1..1440 minutes). */
+function autoSyncIntervalMs(state) {
+  const minutes = Math.min(
+    Math.max(parseInt(state && state.intervalMinutes, 10) || AUTO_SYNC_DEFAULTS.intervalMinutes, AUTO_SYNC_MIN_MINUTES),
+    AUTO_SYNC_MAX_MINUTES,
+  )
+  return minutes * 60000
+}
+
+/** The settings/status shape the page consumes. */
+function publicAutoSync(state) {
+  const minutes = Math.min(
+    Math.max(parseInt(state.intervalMinutes, 10) || AUTO_SYNC_DEFAULTS.intervalMinutes, AUTO_SYNC_MIN_MINUTES),
+    AUTO_SYNC_MAX_MINUTES,
+  )
+  const lastRun = state.lastRun || 0
+  return {
+    enabled: !!state.enabled,
+    intervalMinutes: minutes,
+    repo: state.repo || '',
+    push: state.push !== false,
+    message: state.message || AUTO_SYNC_DEFAULTS.message,
+    lastRun,
+    nextRun: state.enabled && state.repo ? lastRun + autoSyncIntervalMs(state) : 0,
+  }
+}
+
+/** Local "YYYY-MM-DD HH:mm:ss" stamp for commit messages. */
+function localStamp(d = new Date()) {
+  const p = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+}
+
+/** Fill {time} {branch} {count} {files} in the user's commit-message template. */
+function renderAutoMessage(template, vars = {}) {
+  const tpl = String(template || '').trim() || AUTO_SYNC_DEFAULTS.message
+  const out = tpl.replace(/\{(time|branch|count|files)\}/g, (_, key) => String(vars[key] ?? ''))
+  return out.trim().slice(0, 400) || AUTO_SYNC_DEFAULTS.message
+}
+
+/** Push args, retried once with the proxy/ssl http overrides (see gitNetArgs). */
+async function pushRemote(repo, args, run = runGit) {
+  try {
+    return await run(repo, args, MAX_GIT_BUFFER, 180000)
+  } catch (first) {
+    try {
+      return await run(repo, [...await gitNetArgs(), ...args], MAX_GIT_BUFFER, 180000)
+    } catch {
+      throw first
+    }
+  }
+}
+
+/**
+ * One auto-commit + push pass over one repository.
+ * Returns a result object instead of throwing: the caller stores it as the
+ * timer's last status. Never touches a repo with an unfinished merge/rebase,
+ * and never commits from a detached HEAD.
+ */
+export async function autoSyncOnce(options = {}) {
+  const repo = String(options.repo || '').trim()
+  const push = options.push !== false
+  const run = options.run || runGit
+  const result = {
+    ok: false,
+    time: Date.now(),
+    repo,
+    branch: '',
+    changed: 0,
+    commit: '',
+    message: '',
+    committed: false,
+    pushed: false,
+    upstream: '',
+    pushSummary: '',
+    skipped: '',
+    error: '',
+  }
+  if (!repo) {
+    result.error = 'missing-repo'
+    return result
+  }
+  if (!(await isGitRepo(repo))) {
+    result.error = 'not-a-git-repo'
+    return result
+  }
+  // An unfinished merge/rebase/cherry-pick must never be auto-committed on top of.
+  const inProgress = [
+    ['MERGE_HEAD', 'merge-in-progress'],
+    ['CHERRY_PICK_HEAD', 'cherry-pick-in-progress'],
+    ['REVERT_HEAD', 'revert-in-progress'],
+    ['rebase-merge', 'rebase-in-progress'],
+    ['rebase-apply', 'rebase-in-progress'],
+  ]
+  for (const [flag, why] of inProgress) {
+    const head = (await run(repo, ['rev-parse', '-q', '--verify', flag]).catch(() => '')).trim()
+    if (head) {
+      result.ok = true
+      result.skipped = why
+      return result
+    }
+  }
+  const branch = (await run(repo, ['symbolic-ref', '-q', '--short', 'HEAD']).catch(() => '')).trim()
+  if (!branch) {
+    result.ok = true
+    result.skipped = 'detached-head'
+    return result
+  }
+  result.branch = branch
+
+  // --- commit every change (git add -A respects .gitignore) ---
+  const status = await run(repo, ['status', '--porcelain']).catch(() => '')
+  const entries = status.split('\n').map((l) => l.replace(/\r$/, '')).filter((l) => l.trim())
+  result.changed = entries.length
+  if (entries.length) {
+    const names = entries.map((l) => {
+      const p = l.slice(3)
+      const arrow = p.lastIndexOf(' -> ')
+      return (arrow >= 0 ? p.slice(arrow + 4) : p).replace(/^"|"$/g, '')
+    })
+    const short = names.map((p) => basename(p.replace(/\\/g, '/')))
+    await run(repo, ['add', '-A'])
+    const message = renderAutoMessage(options.message, {
+      time: localStamp(),
+      branch,
+      count: entries.length,
+      files: short.slice(0, 3).join('、') + (short.length > 3 ? ' 等' : ''),
+    })
+    await run(repo, ['commit', '-m', message])
+    result.committed = true
+    result.message = message
+    result.commit = (await run(repo, ['rev-parse', '--short', 'HEAD']).catch(() => '')).trim()
+  }
+
+  // --- push (unless everything is already on the remote) ---
+  if (!push) {
+    result.ok = true
+    if (!result.committed) result.skipped = 'no-changes'
+    return result
+  }
+  let upstream = ''
+  try {
+    upstream = (await run(repo, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'])).trim()
+  } catch { upstream = '' }
+  let ahead = 0
+  if (upstream) {
+    ahead = parseInt((await run(repo, ['rev-list', '--count', `${upstream}..HEAD`]).catch(() => '0')).trim(), 10) || 0
+  }
+  if (!upstream || ahead > 0) {
+    try {
+      const args = upstream ? ['push'] : ['push', '-u', 'origin', branch]
+      const out = await pushRemote(repo, args, run)
+      result.pushed = true
+      result.upstream = upstream || `origin/${branch}`
+      result.pushSummary = String(out).trim()
+    } catch (err) {
+      // The commit (if any) stays local and the next tick retries the push.
+      result.error = String((err && err.message) || err).trim() || 'push-failed'
+      return result
+    }
+  }
+  result.ok = true
+  if (!result.committed && !result.pushed) result.skipped = 'no-changes'
+  return result
+}
+
+/** Run `fn` every `ms`; returns a disposer. Prefers the Cordis timer service so
+ *  the interval is torn down with the plugin fiber (and never schedules a second
+ *  timer next to it). */
+function scheduleEvery(ctx, fn, ms) {
+  for (const key of ['interval', 'setInterval']) {
+    if (typeof ctx[key] === 'function') {
+      try {
+        const stop = ctx[key](fn, ms)
+        // A Cordis helper may return nothing (disposal follows the fiber):
+        // accept that instead of stacking a plain interval on top of it.
+        return typeof stop === 'function' ? stop : () => {}
+      } catch { /* try the next helper, then a plain interval */ }
+    }
+  }
+  const id = setInterval(fn, ms)
+  const stop = () => clearInterval(id)
+  if (typeof ctx.on === 'function') {
+    try { ctx.on('dispose', stop) } catch { /* no disposal hook available */ }
+  }
+  return stop
+}
+
 export function apply(ctx, config = {}) {
   const configured = []
   if (config.repo) configured.push(String(config.repo))
@@ -366,6 +676,62 @@ export function apply(ctx, config = {}) {
     return recentKeys.has(k)
   }
   const addRecent = (p) => { recentRepos.add(p); recentKeys.add(normKey(p)) }
+
+  /* ---- auto commit + push: persisted settings + the timer ---- */
+  const autoSync = loadAutoSyncState()
+  let autoSyncRunning = false
+  if (autoSync.repo) {
+    // Re-register the remembered repo so the graph page can select it after a
+    // restart without the user opening the folder picker again.
+    const remembered = findGitRoot(autoSync.repo)
+    if (remembered) {
+      autoSync.repo = remembered
+      addRecent(remembered)
+    }
+  }
+  if (autoSync.enabled) {
+    // Never fire straight after startup: a stale lastRun must not commit
+    // yesterday's half-finished work the moment dsh starts. The first run thus
+    // happens at most one interval after the host booted.
+    if (!autoSync.lastRun || Date.now() - autoSync.lastRun > autoSyncIntervalMs(autoSync)) {
+      autoSync.lastRun = Date.now()
+    }
+  }
+
+  /** One scheduled or manual pass; also the single writer of lastRun/lastResult. */
+  const runAutoSync = async (force = false) => {
+    if (!autoSync.repo) return { ok: false, time: Date.now(), repo: '', error: 'missing-repo' }
+    if (!force && !autoSync.enabled) return { ok: false, time: Date.now(), repo: autoSync.repo, error: 'disabled' }
+    if (autoSyncRunning) return { ok: false, time: Date.now(), repo: autoSync.repo, error: 'busy' }
+    if (!force && Date.now() - (autoSync.lastRun || 0) < autoSyncIntervalMs(autoSync)) {
+      return { ok: false, time: Date.now(), repo: autoSync.repo, error: 'not-due' }
+    }
+    autoSyncRunning = true
+    try {
+      const res = await autoSyncOnce({
+        repo: autoSync.repo,
+        push: autoSync.push !== false,
+        message: autoSync.message,
+      })
+      autoSync.lastRun = Date.now()
+      autoSync.lastResult = res
+      return res
+    } catch (err) {
+      autoSync.lastRun = Date.now()
+      autoSync.lastResult = {
+        ok: false,
+        time: Date.now(),
+        repo: autoSync.repo,
+        error: String((err && err.message) || err),
+      }
+      return autoSync.lastResult
+    } finally {
+      autoSyncRunning = false
+      saveAutoSyncState(autoSync)
+    }
+  }
+
+  scheduleEvery(ctx, () => { void runAutoSync(false) }, AUTO_SYNC_TICK_MS)
 
   ctx.webServer.register({
     kind: 'prefix',
@@ -613,6 +979,86 @@ export function apply(ctx, config = {}) {
           } catch (err) {
             sendJson({ ok: false, error: String((err && err.message) || err) }, 500)
           }
+          return
+        }
+
+        /* ---- session workspace (repo-independent) ---- */
+        if (op === 'sessionws') {
+          // Reliable "which directory belongs to this conversation" answer for
+          // the page: no session/list RPC race, no guessing from recent repos.
+          const sid = String(url.searchParams.get('sid') || '').trim()
+          const resolved = resolveSessionWorkspace(ctx, sid)
+          sendJson({ ok: true, sid, ...resolved })
+          return
+        }
+
+        /* ---- auto commit + push: settings and status (repo-independent) ---- */
+        if (op === 'autosyncget') {
+          sendJson({
+            ok: true,
+            config: publicAutoSync(autoSync),
+            status: autoSync.lastResult,
+            running: autoSyncRunning,
+          })
+          return
+        }
+
+        if (op === 'autosyncset') {
+          // Partial update: only the parameters present in the query change.
+          // A repo is validated (work tree + allowed list) before it becomes
+          // the auto-commit target.
+          const repoParam = String(url.searchParams.get('repo') || '').trim()
+          if (repoParam) {
+            const root = findGitRoot(repoParam)
+            if (!root || !(await isGitRepo(root))) {
+              sendJson({ ok: false, error: 'not-a-git-repo', repo: repoParam }, 400)
+              return
+            }
+            addRecent(root)
+            autoSync.repo = root
+          }
+          const minutes = parseInt(url.searchParams.get('minutes') || '', 10)
+          if (Number.isFinite(minutes)) {
+            autoSync.intervalMinutes = Math.min(Math.max(minutes, AUTO_SYNC_MIN_MINUTES), AUTO_SYNC_MAX_MINUTES)
+          }
+          const flag = (name) => {
+            const v = url.searchParams.get(name)
+            if (v === null) return null
+            return v === '1' || v === 'true'
+          }
+          const enabled = flag('enabled')
+          if (enabled !== null) {
+            // Enabling takes effect right away: make the next tick due instead
+            // of waiting a full interval first (a fresh state has lastRun 0).
+            if (enabled && !autoSync.enabled && !autoSync.lastRun) {
+              autoSync.lastRun = Date.now() - autoSyncIntervalMs(autoSync)
+            }
+            autoSync.enabled = enabled
+          }
+          const push = flag('push')
+          if (push !== null) autoSync.push = push
+          const message = url.searchParams.get('message')
+          if (message !== null && message.trim()) autoSync.message = message.trim().slice(0, 400)
+          if (autoSync.enabled && !autoSync.repo) {
+            sendJson({ ok: false, error: 'missing-repo' }, 400)
+            return
+          }
+          saveAutoSyncState(autoSync)
+          sendJson({ ok: true, config: publicAutoSync(autoSync), status: autoSync.lastResult, running: autoSyncRunning })
+          return
+        }
+
+        if (op === 'autosyncnow') {
+          // "立即执行一次": ignores the schedule but still needs a target repo.
+          if (!autoSync.repo) {
+            sendJson({ ok: false, error: 'missing-repo' }, 400)
+            return
+          }
+          const res = await runAutoSync(true)
+          sendJson(
+            res && res.error === 'busy' ? { ok: false, error: 'busy' } : { ok: true, result: res, config: publicAutoSync(autoSync) },
+            res && res.error === 'busy' ? 409 : 200,
+          )
           return
         }
 

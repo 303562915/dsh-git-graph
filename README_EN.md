@@ -29,6 +29,8 @@ View, browse and manage git repositories right inside the harness conversation �
 - **Right-click menu**: copy hash/message, view details, 🏷️ tag a commit (rename/delete tags too), 🌿 create a branch from this commit, 🌐 open the GitHub commit page, copy repo path, open in file manager
 - **Remote/branch operations**: top-bar `⬇ Fetch` (git fetch) and `⬆ Push` (git push current branch, confirmed first); branch-group right-click — local branches: 🔄 switch / ⬆ push / 🗑️ delete (merged-only, HEAD protected), remote branches: ⬇ fetch / copy remote branch name
 - **Remote branches always visible**: remote group headers render even when fully synced with a local branch, labelled 「已同步」(synced) or 「已包含」(contained)
+- **Workspace detection (v0.15)**: the graph now resolves the conversation's directory on the Host side from `ctx.sessions` + `ctx.workingDirectory` instead of relying on the page-side session-list RPC, so it no longer misses the workspace when the iframe mounts before the Session is ready. Failed lookups retry, the workspace is re-checked every 20 seconds and the repo switches with it, the status bar shows 「🗂 跟随工作区」/「📌 手动选择仓库」 (click to force a re-resolve), and a manual repo choice is remembered per conversation instead of leaking into other conversations
+- **⚡ Auto commit + push (v0.15, off by default, your own interval)**: enable it in the top-bar 「⚡ 自动提交」 menu and every N minutes (default 1, 1–1440) the plugin `git add -A`s the current repository (the one discovered in the current conversation workspace; it follows the repo shown at the top of the page), commits, and pushes it to origin. The message template supports `{time} {branch} {count} {files}`. The timer runs in the Host process, so closing the page or switching tabs keeps it going; the menu shows the last outcome (files committed, whether the push succeeded, the error) and the next run, plus a "run once now" button. Unfinished merge/rebase, detached HEAD, and clean trees are skipped, and a failed push keeps the local commit for the next tick to retry
 - **Auto-update (degrades by mount type)**: on normal installs it silently checks the latest GitHub tag when the graph opens; when a newer version exists the top bar shows 「🔄 新版本 vX.Y」— one click downloads and swaps the plugin files (old files are backed up, failures roll back automatically), then a restart applies it. When the plugin is mounted from a git checkout (`link:`), the update button hides automatically and the UI suggests `git pull` instead — files owned by git are never overwritten
 - **State memory**: branch filter, group toggles, fold states and theme persist across refreshes (keys unified to `gg2-*` since v0.8; branch groups are expanded by default on first open)
 - **Multi-repo switching**: a dropdown at the top of the graph page switches between repos
@@ -76,7 +78,9 @@ Open http://127.0.0.1:3080 and select the **Git 图谱** tab in any session.
 
 > **Permissions & provenance**: the plugin runs read-only `git` commands (graph/diff/log)
 > inside directories you authorize; write operations (stage/commit/push…) always ask for
-> your confirmation in the graph page. **Self-update degrades by mount type**: when mounted
+> your confirmation in the graph page — **the single exception is 「⚡ 自动提交 + 推送」,
+> which is off by default** and only commits/pushes on your interval after you tick
+> "enable" in its menu (untick it any time). **Self-update degrades by mount type**: when mounted
 > from a git checkout (`link:`) the one-click update is disabled (so it never rewrites files
 > your git owns) — upgrade with `git pull` in the plugin repository instead; other install
 > shapes keep the GitHub one-click self-update (with backup and rollback). Compatibility
@@ -106,7 +110,25 @@ Declared in `package.json`: both `engines.dsh` and `peerDependencies["@deepseek-
 | Commit row | Click for details; Ctrl+click to compare with another commit |
 | Right-click a commit row | Copy / details / tag / create branch from commit / open GitHub commit page / copy repo path / open in file manager |
 | "未提交改动" status line | Click to scroll to the top changes block |
+| 「🗂 跟随工作区 / 📌 手动选择仓库」 in the status bar | Shows where the current repository comes from (following this conversation's workspace vs. a manual pick); click to drop the manual pick and re-resolve the workspace |
 | ↻ Refresh | Reload repository data |
+| ⚡ Auto commit | Opens the settings menu: enable, interval in minutes, push or not, commit-message template, and "run once now". While enabled the button reads 「⚡ 自动提交 · N 分钟」 and the menu shows the last outcome and the next run |
+
+### ⚡ Auto commit + push
+
+1. Click 「⚡ 自动提交」 in the top bar.
+2. Set the **interval in minutes** (default `1`, range 1–1440) and keep "also push to origin" checked if you want pushes.
+3. Optionally edit the **commit-message template** — `{time}` (local timestamp), `{branch}`, `{count}` (changed entries), `{files}` (first few names).
+4. Check **启用自动提交 + 推送** and it runs on schedule; the menu then reports e.g. "上次 10:52:30：已提交 3 项改动并推送" together with the next run time.
+
+Behaviour notes:
+
+- **Target repository** = the repository currently shown at the top of the page (by default the git repo of the current conversation workspace); switching the repo in the top dropdown switches the auto-commit target too.
+- **The timer lives in the Host process**, so it keeps running while `dsh web` is up even with the page closed. After a `dsh web` restart it does not catch up immediately — the first run happens one interval later.
+- **Commit scope**: `git add -A` (honouring `.gitignore`), i.e. every uncommitted change in that repository, with the templated message.
+- **Safety skips**: merge/rebase/cherry-pick in progress, detached HEAD, and clean working trees are left alone; a failed push (credentials, network, non-fast-forward) keeps the local commit, reports the error, and retries on the next tick.
+- **Where settings live**: `$DSH_HOME/git-graph-autosync.json`, outside the plugin directory, so the one-click self-update cannot wipe them.
+- ⚠️ Auto mode does **not** ask for confirmation per action (that is the point of a timer), so double-check the interval and the target repo before enabling; uncheck 「启用」 to stop it.
 
 ## 🛠️ Development
 
@@ -115,6 +137,7 @@ git-graph/
 ├── index.js          # Server half: git API (graph/branches/workstatus/workfile/diff/...)
 ├── client.js         # Client half: "Git 图谱" session tab
 ├── web/index.html    # The graph page (standalone page inside an iframe)
+├── test/             # autosync.test.mjs (auto commit/push core) / host-wiring.test.mjs (host ops + timer) / markup.test.mjs (page static checks)
 ├── package.json      # Plugin manifest (dsh.client + bundle patch + peerDependencies)
 ├── cordis.patch.yml  # Profile mount point
 └── scripts/          # check-compat.mjs / publish.mjs / compat-isolated-test.ps1
@@ -128,6 +151,7 @@ dsh plugin --profile web add link:<path to this repository>
 
 # After editing
 node --check index.js client.js   # syntax check (same for the web/index.html inline script)
+npm test                          # auto commit/push core (throwaway repos) + page static checks
 # Restart dsh web to apply (index.js / client.js changes need a restart; web/index.html only needs a refresh)
 ```
 

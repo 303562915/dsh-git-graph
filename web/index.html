@@ -212,6 +212,41 @@
   }
   #themeMenu label:hover { background: var(--bg4); }
   #themeMenu input { accent-color: var(--accent); cursor: pointer; }
+  /* ===== 自动提交 + 推送（host 端定时，前端只设置与展示） ===== */
+  .asWrap { position: relative; }
+  #asMenu {
+    display: none; position: absolute; top: 32px; right: 0; z-index: 30;
+    width: 272px; background: var(--bg2); border: 1px solid var(--border);
+    border-radius: 10px; padding: 9px; box-shadow: 0 10px 34px rgba(0,0,0,.45);
+    font-size: 12px; text-align: left;
+  }
+  #asMenu.show { display: block; }
+  #asMenu .as-target {
+    color: var(--text3); font-size: 11px; line-height: 1.4;
+    padding: 1px 2px 7px; margin-bottom: 6px; border-bottom: 1px solid var(--border);
+    word-break: break-all;
+  }
+  #asMenu .as-row { display: flex; align-items: center; gap: 7px; padding: 4px 2px; white-space: nowrap; }
+  #asMenu .as-row input[type="checkbox"] { accent-color: var(--accent); cursor: pointer; }
+  #asMenu .as-row input[type="number"] {
+    width: 60px; height: 24px; border: 1px solid var(--border); border-radius: 6px;
+    background: var(--bg3); color: var(--text); padding: 0 6px; font-size: 12px; outline: none;
+  }
+  #asMenu .as-row input[type="text"] {
+    flex: 1; min-width: 0; height: 24px; border: 1px solid var(--border); border-radius: 6px;
+    background: var(--bg3); color: var(--text); padding: 0 6px; font-size: 11.5px; outline: none;
+  }
+  #asMenu .as-row input:focus { border-color: var(--accent); }
+  #asMenu .as-hint { padding: 5px 2px 0; color: var(--text3); font-size: 11px; line-height: 1.5; }
+  #asMenu .as-hint .ok { color: var(--green); }
+  #asMenu .as-hint .bad { color: var(--orange); }
+  #asMenu .as-foot { display: flex; gap: 6px; margin-top: 8px; }
+  #asMenu .as-foot button {
+    height: 26px; padding: 0 10px; border: 1px solid var(--border); border-radius: 7px;
+    background: var(--bg3); color: var(--text); cursor: pointer; font-size: 11.5px;
+  }
+  #asMenu .as-foot button:hover:not(:disabled) { border-color: var(--text3); background: var(--bg4); }
+  #asMenu .as-foot button:disabled { opacity: .55; cursor: default; }
   /* stats bar under the header */
   #statsBar {
     position: relative; z-index: 1;
@@ -721,6 +756,8 @@
   #statusLine .dirty { color: var(--orange); cursor: pointer; }
   #statusLine .dirty:hover { text-decoration: underline; }
   #statusLine .clean { color: var(--green); }
+  #statusLine .ws-follow { color: var(--text3); cursor: pointer; flex: none; }
+  #statusLine .ws-follow:hover { color: var(--accent); text-decoration: underline; }
   /* plugin version badge pinned to the right end of the status bar */
   #statusLine .gg-version {
     margin-left: auto; flex: none;
@@ -821,6 +858,18 @@
   <button id="btnPush" title="推送当前分支到远程（git push）">⬆ 推送</button>
   <button id="btnRefresh" title="重新加载">↻ 刷新</button>
   <button id="btnUpdate" title="检查插件新版本" style="display:none">🔄 检查更新</button>
+  <div class="asWrap">
+    <button id="btnAutoSync" title="每隔 N 分钟自动提交并推送当前仓库的改动（Host 端定时，关闭页面也会继续）">⚡ 自动提交</button>
+    <div id="asMenu">
+      <div class="as-target" id="asTarget"></div>
+      <label class="as-row"><input type="checkbox" id="asEnabled"> 启用自动提交 + 推送</label>
+      <label class="as-row">每隔 <input type="number" id="asMinutes" min="1" max="1440" step="1" title="间隔分钟数（1–1440）"> 分钟</label>
+      <label class="as-row"><input type="checkbox" id="asPush"> 同时推送到 origin</label>
+      <label class="as-row">信息 <input type="text" id="asMessage" spellcheck="false" title="提交信息模板，支持 {time} {branch} {count} {files}"></label>
+      <div class="as-hint" id="asHint"></div>
+      <div class="as-foot"><button id="asNow">立即执行一次</button></div>
+    </div>
+  </div>
   <div class="themeWrap">
     <button id="btnTheme" title="切换主题">◐ 主题</button>
     <div id="themeMenu">
@@ -1139,6 +1188,165 @@ $("themeMenu").addEventListener("change", (ev) => {
 });
 document.addEventListener("click", (ev) => {
   if (!ev.target.closest(".themeWrap")) $("themeMenu").classList.remove("show");
+});
+
+/* ===================== 自动提交 + 推送（每隔 N 分钟） =====================
+   前端只负责设置与展示，真正执行的是 Host 端（index.js）的定时器，所以关掉
+   页面 / 切到别的标签也会按间隔继续提交推送。开关与偏好存在本地（gg2-autosync），
+   每次加载、切换仓库或改动设置都会把「当前显示的仓库 + 偏好」同步给 Host。 */
+let AUTOSYNC = loadStored("gg2-autosync", { enabled: false, minutes: 1, push: true, message: "chore: 自动提交 {time}" });
+let AUTOSYNC_SERVER = null;  // Host 端返回的 { config, status, running }
+let AUTOSYNC_ERR = "";       // Host 拒绝最近一次设置时的原因
+
+function asMinutes() {
+  const n = parseInt($("asMinutes").value, 10);
+  return Math.min(Math.max(isNaN(n) ? 1 : n, 1), 1440);
+}
+function hhmmss(ts) {
+  const d = new Date(ts);
+  const p = (n) => String(n).padStart(2, "0");
+  return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+}
+
+/** 用本地意图 + Host 真值渲染菜单与状态行。 */
+function renderAutoSyncMenu() {
+  const cfg = (AUTOSYNC_SERVER && AUTOSYNC_SERVER.config) || null;
+  const enabled = cfg ? !!cfg.enabled : !!AUTOSYNC.enabled;
+  const minutes = cfg ? cfg.intervalMinutes : (parseInt(AUTOSYNC.minutes, 10) || 1);
+  const btn = $("btnAutoSync");
+  btn.classList.toggle("on", enabled);
+  btn.textContent = enabled ? "⚡ 自动提交 · " + minutes + " 分钟" : "⚡ 自动提交";
+  $("asTarget").textContent = "目标仓库：" + (REPO || "（当前没有可用的仓库）");
+  // 不打断正在输入的输入框
+  const setV = (el, v) => { if (document.activeElement !== el) el.value = v; };
+  $("asEnabled").checked = enabled;
+  setV($("asMinutes"), String(minutes));
+  $("asPush").checked = cfg ? !!cfg.push : AUTOSYNC.push !== false;
+  setV($("asMessage"), (cfg && cfg.message) || AUTOSYNC.message || "chore: 自动提交 {time}");
+  const hint = $("asHint");
+  hint.innerHTML = "";
+  const add = (cls, text) => {
+    const d = document.createElement("div");
+    if (cls) d.className = cls;
+    d.textContent = text;
+    hint.appendChild(d);
+  };
+  const status = AUTOSYNC_SERVER && AUTOSYNC_SERVER.status;
+  if (!enabled) {
+    add("", "未启用。启用后每隔 " + minutes + " 分钟把本仓库的改动自动提交" +
+      (($("asPush").checked) ? "并推送到 origin" : "（不推送）") + "。");
+  } else if (status && status.time) {
+    const head = "上次 " + hhmmss(status.time) + "：";
+    if (status.error) add("bad", head + "失败 — " + status.error);
+    else if (status.skipped === "no-changes") add("", head + "无改动，已跳过");
+    else if (status.skipped) add("", head + "跳过（" + status.skipped + "）");
+    else if (status.committed && status.pushed) add("ok", head + "已提交 " + status.changed + " 项改动并推送");
+    else if (status.committed) add("ok", head + "已本地提交 " + status.changed + " 项改动（未推送）");
+    else if (status.pushed) add("ok", head + "已推送本地提交");
+    else add("", head + "无操作");
+  } else {
+    add("", "已启用，等待首次执行…");
+  }
+  if (enabled) {
+    const next = cfg && cfg.nextRun ? cfg.nextRun : 0;
+    if (!next) add("", "下次执行时间待定");
+    else if (next <= Date.now() + 20000) add("", "已启用，稍后自动执行");
+    else add("", "下次大约 " + hhmmss(next));
+  }
+  if (AUTOSYNC_ERR) add("bad", "Host 拒绝设置：" + AUTOSYNC_ERR);
+  $("asNow").disabled = !REPO;
+}
+
+/** 把当前仓库 + 本地偏好同步给 Host（Host 不记得仓库时无法自动提交）。 */
+async function pushAutoSyncToHost() {
+  try {
+    const res = await api("autosyncset", {
+      enabled: AUTOSYNC.enabled ? 1 : 0,
+      minutes: parseInt(AUTOSYNC.minutes, 10) || 1,
+      push: AUTOSYNC.push !== false ? 1 : 0,
+      message: AUTOSYNC.message || "chore: 自动提交 {time}",
+    });
+    AUTOSYNC_ERR = res && res.ok ? "" : ((res && res.error) || "");
+    if (res && res.ok) AUTOSYNC_SERVER = res;
+  } catch { /* 旧版 Host 没有该接口：仅本地保存 */ }
+  renderAutoSyncMenu();
+}
+
+/** 读取表单 -> 本地 -> Host。 */
+function readAutoSyncForm() {
+  AUTOSYNC = {
+    enabled: $("asEnabled").checked,
+    minutes: asMinutes(),
+    push: $("asPush").checked,
+    message: $("asMessage").value.trim() || "chore: 自动提交 {time}",
+  };
+  saveStored("gg2-autosync", AUTOSYNC);
+  return pushAutoSyncToHost();
+}
+
+/** 拉取 Host 端的最近结果（结果由定时器写入，页面只读）。 */
+async function refreshAutoSyncStatus() {
+  try {
+    const res = await api("autosyncget");
+    if (res && res.ok) {
+      AUTOSYNC_SERVER = res;
+      const menu = $("asMenu");
+      // 用户正在菜单里输入时不要覆盖他填的内容
+      if (!(menu.classList.contains("show") && menu.contains(document.activeElement))) renderAutoSyncMenu();
+    }
+  } catch { /* ignore */ }
+}
+
+/** 页面加载：以 Host 为准恢复正在运行的开关，再把当前仓库同步过去。 */
+async function initAutoSync() {
+  renderAutoSyncMenu();
+  try {
+    const res = await api("autosyncget");
+    if (res && res.ok) {
+      AUTOSYNC_SERVER = res;
+      // Host 是定时器的真正执行者：它还在跑就别因为本地存储丢失而悄悄关掉。
+      if (res.config && res.config.enabled && !AUTOSYNC.enabled) AUTOSYNC.enabled = true;
+    }
+  } catch { /* 旧版 Host */ }
+  renderAutoSyncMenu();
+  if (REPO) await pushAutoSyncToHost();
+}
+
+$("btnAutoSync").addEventListener("click", (ev) => {
+  ev.stopPropagation();
+  const m = $("asMenu");
+  const show = !m.classList.contains("show");
+  m.classList.toggle("show", show);
+  if (show) { renderAutoSyncMenu(); void refreshAutoSyncStatus(); }
+});
+$("asMenu").addEventListener("click", (ev) => ev.stopPropagation());
+$("asEnabled").addEventListener("change", () => { void readAutoSyncForm(); });
+$("asPush").addEventListener("change", () => { void readAutoSyncForm(); });
+$("asMinutes").addEventListener("change", () => { void readAutoSyncForm(); });
+$("asMessage").addEventListener("change", () => { void readAutoSyncForm(); });
+$("asNow").addEventListener("click", async () => {
+  const b = $("asNow");
+  const orig = b.textContent;
+  b.disabled = true;
+  b.textContent = "执行中…";
+  try {
+    const res = await api("autosyncnow");
+    AUTOSYNC_ERR = res && res.ok ? "" : ((res && res.error) || "");
+    if (res && res.result) {
+      AUTOSYNC_SERVER = Object.assign({}, AUTOSYNC_SERVER || {}, { status: res.result, config: res.config || (AUTOSYNC_SERVER || {}).config });
+    }
+    await reloadGraphLight().catch(() => {});
+    refreshWorkdir();
+  } catch (err) {
+    AUTOSYNC_ERR = err.message || String(err);
+  } finally {
+    b.disabled = false;
+    b.textContent = orig;
+    renderAutoSyncMenu();
+  }
+});
+document.addEventListener("click", (ev) => {
+  if (!ev.target.closest(".asWrap")) $("asMenu").classList.remove("show");
 });
 
 /* ===================== api ===================== */
@@ -2483,6 +2691,26 @@ function renderStatusLine() {
     clean.textContent = "✓ 工作区干净";
     el.appendChild(clean);
   }
+  // 仓库来源指示：跟随对话工作区 / 手动选择（点一下可强制重新识别）
+  const follow = document.createElement("span");
+  follow.className = "ws-follow";
+  const following = !!(WS_ROOT && REPO && REPO === WS_ROOT);
+  follow.textContent = following ? "🗂 跟随工作区" : "📌 手动选择仓库";
+  follow.title = following
+    ? "当前显示的是本对话工作区里的仓库：" + WS_ROOT + "（识别来源：" + (SESSION_WS_SOURCE || "?") + "）"
+    : (WS_ROOT
+      ? "本对话工作区是 " + WS_ROOT + "，你手动切到了 " + (REPO || "?") + "；点此可切回跟随工作区"
+      : "没有识别到本对话的工作区" + (SESSION_WS_ERR ? "（" + SESSION_WS_ERR + "）" : "") +
+        (SESSION_WS ? "：" + SESSION_WS : "") + "；点此强制重新识别");
+  follow.addEventListener("click", async () => {
+    SESSION_WS = "";
+    SESSION_WS_ERR = "";
+    await ensureSessionWs(true);
+    const picks = loadStored("gg2-picks", {});
+    if (SID_PARAM && picks[SID_PARAM]) { delete picks[SID_PARAM]; saveStored("gg2-picks", picks); }
+    await load();
+  });
+  el.appendChild(follow);
   // version badge pinned to the right end of the status bar
   const ver = document.createElement("span");
   ver.className = "gg-version";
@@ -2495,16 +2723,33 @@ function renderStatusLine() {
 
 /* ===================== load ===================== */
 const SID_PARAM = new URLSearchParams(location.search).get("sid") || ""; // hosting session id
-let SESSION_WS = ""; // resolved workspace path of the hosting session
+let SESSION_WS = "";        // resolved workspace path of the hosting session
+let SESSION_WS_SOURCE = ""; // 'session' | 'latest-session' | 'default' | 'rpc'
+let SESSION_WS_ERR = "";    // why the last resolution attempt failed (shown in the UI)
+let WS_ROOT = "";           // git root of the session workspace, if it is a repo
+let WS_RECHECK_AT = 0;      // throttle for re-resolving the workspace
 
 /**
- * Resolve the hosting session's cwd via the DSH internal session.list Remote.
- * Wire format (typert gateway): POST /api/session/<method>, message.method is
- * "namespace/method", and payload carries exactly one named "args" field
- * ({ args: { _request: {} } }). The old dotted form ("session.list") never
- * reaches the gateway table — it returns 404 and the workspace stays empty.
+ * Resolve the hosting session's working directory.
+ *  1) Host op `sessionws` (ctx.sessions + ctx.workingDirectory): the reliable
+ *     path — it answers from committed Host state, so it does not race the
+ *     session's appearance in the session list.
+ *  2) Fallback: the DSH internal session.list Remote (older Host builds).
+ * Returns "" when neither knows a directory; callers retry later instead of
+ * caching the failure forever.
  */
 async function resolveSessionWs() {
+  try {
+    const res = await api("sessionws", SID_PARAM ? { sid: SID_PARAM } : {});
+    if (res && res.ok && res.cwd) {
+      SESSION_WS_SOURCE = res.source || "session";
+      SESSION_WS_ERR = "";
+      return String(res.cwd);
+    }
+    SESSION_WS_ERR = (res && res.error) || "no-session-cwd";
+  } catch (err) {
+    SESSION_WS_ERR = (err && err.message) || String(err);
+  }
   try {
     const res = await fetch("/api/session/list", {
       method: "POST",
@@ -2524,7 +2769,7 @@ async function resolveSessionWs() {
     // Exact match first: the iframe carries the hosting session id (?sid=).
     if (SID_PARAM) {
       const entry = items.find((s) => s.sessionId === SID_PARAM);
-      if (entry && entry.cwd) return entry.cwd;
+      if (entry && entry.cwd) { SESSION_WS_SOURCE = "rpc"; return entry.cwd; }
     }
     // Fallback: no sid (page opened directly) or no match — pick the most
     // recently active non-blank session that has a cwd, so the graph still
@@ -2532,12 +2777,25 @@ async function resolveSessionWs() {
     const latest = items
       .filter((s) => !s.blank && s.cwd)
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
-    if (latest && latest.cwd) return latest.cwd;
-    return "";
+    if (latest && latest.cwd) { SESSION_WS_SOURCE = "rpc"; return latest.cwd; }
   } catch (err) {
     console.warn("[git-graph] session/list failed:", err);
-    return "";
+    if (!SESSION_WS_ERR) SESSION_WS_ERR = (err && err.message) || String(err);
   }
+  return "";
+}
+
+/** Resolve the workspace, retrying a few times: the iframe can mount before the
+ *  Session (or the gateway) is ready, which used to leave the graph stuck on the
+ *  "not a git repo" empty state until a manual ↻ 刷新. */
+async function ensureSessionWs(force) {
+  if (SESSION_WS && !force) return SESSION_WS;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const ws = await resolveSessionWs();
+    if (ws) { SESSION_WS = ws; return ws; }
+    await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+  }
+  return SESSION_WS || "";
 }
 
 /** 当前对话不是 git 仓库：显示空态，不显示图谱。 */
@@ -2560,7 +2818,13 @@ function showEmpty(ws) {
   scanBtn.disabled = false;
   $("scanResults").innerHTML = "";
   $("esTitle").textContent = "当前对话区域不是 Git 仓库";
-  $("esSub").textContent = "该对话的工作区没有 git 仓库。可以点击下方按钮浏览并打开其他文件夹的 Git 仓库。";
+  $("esSub").textContent = "该对话的工作区没有 git 仓库。可以点击下方按钮浏览并打开其他文件夹的 Git 仓库：";
+  if (!ws) {
+    // 没识别到工作区（识别失败）：给出原因与重试入口，而不是静默空态
+    $("esTitle").textContent = "未识别到当前对话的工作区";
+    $("esSub").textContent = "没能从 DSH 拿到本对话的工作目录" + (SESSION_WS_ERR ? "（" + SESSION_WS_ERR + "）" : "") +
+      "。可点「↻ 刷新」或底部状态栏的「📌 手动选择仓库」重试识别，也可以直接浏览磁盘选择仓库：";
+  }
   $("emptyState").classList.remove("hidden");
 }
 function hideEmpty() {
@@ -2571,7 +2835,7 @@ async function load() {
   $("loading").classList.remove("hidden");
   hideEmpty();
   try {
-    if (!SESSION_WS) SESSION_WS = await resolveSessionWs();
+    if (!SESSION_WS) await ensureSessionWs(false);
     const ws = SESSION_WS;
     // 重新注册用户通过「打开文件夹」添加过的仓库（服务端内存态重启后重置）
     const saved = ADDED_REPOS.filter(Boolean);
@@ -2588,12 +2852,17 @@ async function load() {
       showEmpty(SESSION_WS);
       return;
     }
-    // 当前仓库：上次选择的 > 会话工作区根 > 用户添加的第一个 > 服务端默认
+    // 当前仓库：本对话手动选择 > 会话工作区根 > 上次选择 > 用户添加的第一个 > 服务端默认
+    // （工作区优先于「上次选择」：否则换一个对话仍停在旧仓库，看起来就像没识别到工作区）
     const available = repos.repos;
     let current = repos.current;
+    WS_ROOT = repos.wsIsGit && repos.wsRoot ? repos.wsRoot : "";
+    const picks = loadStored("gg2-picks", {});
+    const mine = SID_PARAM && picks[SID_PARAM] && available.includes(picks[SID_PARAM]) ? picks[SID_PARAM] : "";
     const last = loadStored("gg2-currepo", "");
-    if (last && available.includes(last)) current = last;
-    else if (repos.wsIsGit && repos.wsRoot) current = repos.wsRoot;
+    if (mine) current = mine;
+    else if (WS_ROOT) current = WS_ROOT;
+    else if (last && available.includes(last)) current = last;
     else if (saved.length) {
       const f = available.find((r) => r === saved[0]);
       if (f) current = f;
@@ -2602,6 +2871,7 @@ async function load() {
     REPO = current;
     $("repoLabel").textContent = REPO;
     $("repoLabel").title = REPO;
+    void pushAutoSyncToHost();   // 自动提交跟随当前显示的仓库
     // repo switcher (hidden when only one repo); show the folder name, full path in title
     const sw = $("repoSwitch");
     REPO_LIST = available;
@@ -2970,11 +3240,19 @@ $("repoSwitch").addEventListener("change", (ev) => {
   if (!v || v === REPO) return;
   REPO = v;
   saveStored("gg2-currepo", v);
+  // 手动选择按对话记住：别的对话仍然自动跟随它自己的工作区
+  if (SID_PARAM) {
+    const picks = loadStored("gg2-picks", {});
+    picks[SID_PARAM] = v;
+    saveStored("gg2-picks", picks);
+  }
   $("repoLabel").textContent = v;
   $("repoLabel").title = v;
   wdDiffCache.clear();
   reloadGraphLight();
   refreshWorkdir();
+  renderStatusLine();
+  void pushAutoSyncToHost();   // 自动提交跟随当前显示的仓库
 });
 
 /* ---- self-update: check GitHub for a newer tag, offer one-click update ---- */
@@ -3409,6 +3687,26 @@ async function autoRefreshTick() {
   if (!REPO) return;                      // empty state: no repo to poll (avoids 400 noise)
   AUTO_REFRESHING = true;
   try {
+    // 跟随工作区：定时重新解析本对话目录，变了就整体重载（自动切换仓库）。
+    // 只在识别失败时也重试，这样不必手动点「↻ 刷新」。
+    if (Date.now() >= WS_RECHECK_AT) {
+      WS_RECHECK_AT = Date.now() + 20000;
+      const ws = await resolveSessionWs();
+      if (ws && ws !== SESSION_WS) {
+        SESSION_WS = ws;
+        if (SID_PARAM) {
+          const picks = loadStored("gg2-picks", {});
+          if (picks[SID_PARAM]) { delete picks[SID_PARAM]; saveStored("gg2-picks", picks); }
+        }
+        await load();
+        return;
+      }
+      if (!ws && !SESSION_WS) {
+        // 之前没识别到：再试几次，识别成功才重载（避免每 20 秒闪一次加载）
+        await ensureSessionWs(true);
+        if (SESSION_WS) { await load(); return; }
+      }
+    }
     // Working tree changes (cheap).
     const ws = await api("workstatus");
     if (ws.ok) {
@@ -3430,6 +3728,15 @@ async function autoRefreshTick() {
         await reloadGraphLight();
       }
     }
+    // 自动提交/推送：Host 端定时器的最近结果与下次时间
+    try {
+      const as = await api("autosyncget");
+      if (as && as.ok) {
+        AUTOSYNC_SERVER = as;
+        const menu = $("asMenu");
+        if (!(menu.classList.contains("show") && menu.contains(document.activeElement))) renderAutoSyncMenu();
+      }
+    } catch { /* 旧版 Host 没有该接口 */ }
   } catch { /* ignore transient failures */ }
   finally { AUTO_REFRESHING = false; }
 }
@@ -3509,6 +3816,7 @@ window.addEventListener("dblclick", (ev) => {
 
 followParentTheme();
 applyTheme();
+void initAutoSync();
 load();
 </script>
 </body>
